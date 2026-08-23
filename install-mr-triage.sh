@@ -1,31 +1,63 @@
 #!/bin/bash
-# Install /mr-triage command + agents + hook for Claude Code
-# Usage: bash install-mr-triage.sh
-# Works on any Mac/Linux machine with Claude Code installed.
-# Idempotent — safe to run multiple times.
+# Install /mr-triage command + agents + hook for Claude Code, Cursor, and opencode.
+# Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|all]
+# Works on any Mac/Linux machine. Idempotent — safe to run multiple times.
+#
+# Target capabilities:
+#   claude   — command + 2 sub-agents + detect hook (full parity, original)
+#   opencode — command + 2 subagents + chat.message plugin (full parity)
+#   cursor   — single inlined command + beforeSubmitPrompt hook
+#              (Cursor has no custom sub-agents; fetcher/auto logic is merged)
 
 set -e
 
-CLAUDE_DIR="$HOME/.claude"
-SCRIPTS_DIR="$CLAUDE_DIR/scripts"
-AGENTS_DIR="$CLAUDE_DIR/agents"
-COMMANDS_DIR="$CLAUDE_DIR/commands"
-SETTINGS_FILE="$CLAUDE_DIR/settings.json"
+TARGET="all"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target=*) TARGET="${1#*=}" ;;
+        --target)   shift; TARGET="$1" ;;
+        *) echo "Unknown option: $1 (use --target claude|cursor|opencode|all)" >&2; exit 1 ;;
+    esac
+    shift
+done
 
-CMD_FILE="$COMMANDS_DIR/mr-triage.md"
-FETCHER_FILE="$AGENTS_DIR/mr-triage-fetcher.md"
-AUTO_FILE="$AGENTS_DIR/mr-triage-auto.md"
-DETECT_HOOK="$SCRIPTS_DIR/detect-mr-intent.sh"
-PREFLIGHT_SCRIPT="$SCRIPTS_DIR/mr-triage-preflight.sh"
+case "$TARGET" in
+    claude|cursor|opencode|all) ;;
+    *) echo "Invalid --target '$TARGET' (use claude|cursor|opencode|all)" >&2; exit 1 ;;
+esac
 
-echo "==> Creating directories..."
-mkdir -p "$SCRIPTS_DIR" "$AGENTS_DIR" "$COMMANDS_DIR"
+has_target() { [ "$TARGET" = "all" ] || [[ "$TARGET" == *"$1"* ]]; }
+
+require_jq_warn() {
+    if ! command -v jq &> /dev/null; then
+        echo ""
+        echo "WARNING: jq is not installed. Cannot auto-update $1."
+        echo "Install jq (brew install jq / apt install jq) and re-run, or add the entry manually."
+        return 1
+    fi
+    return 0
+}
+
+# Print a file's content minus its leading YAML frontmatter block.
+body_of() {
+    awk 'NR==1 && $0=="---" {infm=1; next}
+         infm==1            { if ($0=="---") infm=2; next }
+         {print}' "$1"
+}
+
+STAGING=$(mktemp -d)
+trap 'rm -rf "$STAGING"' EXIT
+
+# ======================================================================
+# Canonical sources written to staging (Claude Code format)
+# ======================================================================
+
+echo "==> Preparing files..."
 
 # ----------------------------------------------------------------------
 # 1. /mr-triage command
 # ----------------------------------------------------------------------
-echo "==> Writing $CMD_FILE..."
-cat > "$CMD_FILE" << 'MRTRIAGE_CMD_EOF'
+cat > "$STAGING/mr-triage.md" << 'MRTRIAGE_CMD_EOF'
 ---
 name: mr-triage
 description: Triage unresolved MR threads — classify MUST_FIX, CONSIDER, WONT_FIX with code verification and business context
@@ -155,7 +187,7 @@ For each thread, determine whether `reviewer_body` substring-matches any `unifie
 1. Reviewer references function/var **not present in actual code** → `WONT_FIX(STALE_PREMISE)`
 2. Reviewer assumes behavior **not occurring in actual code** → `WONT_FIX(STALE_PREMISE)`
 3. `has_reply=true` AND `fix_verified=true` → `WONT_FIX(ALREADY_FIXED)` *(if thread still unresolved: note author forgot to close it)*
-3a. `has_reply=true` AND `fix_verified=false` → `MUST_FIX(CLAIMED_BUT_NOT_IMPLEMENTED)` — author replied "fixed" but code shows otherwise
+3a. `has_reply=true` AND `fix_verified=false` → `MUST_FIX(CLAIMED_BUT_NOT_IMPLEMENTED)` — author said "fixed" but code shows otherwise
 3b. `has_reply=true` AND `fix_verified=null` → `WONT_FIX(ALREADY_FIXED)` with note: "runtime-only, cannot verify from code"
 4. **Business-decision match** — any of:
    (a) `covered_topic` resolved by user via conflict prompt (`status ∈ {ALIGNED, RESOLVED, SINGLE_SOURCE}`)
@@ -261,13 +293,11 @@ Replies — Posted: {N} | Modified: {N} | Skipped: {N} | Resolved: {N}
 Fixes   — Implemented: {N} | Post-discussion: {N} | Skipped: {N}
 ```
 MRTRIAGE_CMD_EOF
-echo "    Done: $CMD_FILE"
 
 # ----------------------------------------------------------------------
 # 2. mr-triage-fetcher agent
 # ----------------------------------------------------------------------
-echo "==> Writing $FETCHER_FILE..."
-cat > "$FETCHER_FILE" << 'MRTRIAGE_FETCHER_EOF'
+cat > "$STAGING/mr-triage-fetcher.md" << 'MRTRIAGE_FETCHER_EOF'
 ---
 name: mr-triage-fetcher
 description: Fetches GitLab MR threads, loads business context, and enriches with code snippets for the mr-triage workflow. Runs Steps 0–3 autonomously and returns structured JSON for the orchestrator to classify.
@@ -399,13 +429,11 @@ Return ONLY this JSON block (no prose before or after):
 }
 ```
 MRTRIAGE_FETCHER_EOF
-echo "    Done: $FETCHER_FILE"
 
 # ----------------------------------------------------------------------
 # 3. mr-triage-auto agent
 # ----------------------------------------------------------------------
-echo "==> Writing $AUTO_FILE..."
-cat > "$AUTO_FILE" << 'MRTRIAGE_AUTO_EOF'
+cat > "$STAGING/mr-triage-auto.md" << 'MRTRIAGE_AUTO_EOF'
 ---
 name: mr-triage-auto
 description: Autonomous mr-triage agent for --auto mode. Classifies threads, auto-publishes WONT_FIX replies, and reports MUST_FIX/CONSIDER without user interaction.
@@ -557,36 +585,46 @@ To commit these auto-resolutions: `/mr-triage --auto !{mr_iid}`
 To handle MUST_FIX/CONSIDER interactively: `/mr-triage !{mr_iid}`
 ```
 MRTRIAGE_AUTO_EOF
-echo "    Done: $AUTO_FILE"
 
 # ----------------------------------------------------------------------
-# 4. detect-mr-intent.sh — UserPromptSubmit hook
+# 4. detect-mr-intent.sh — prompt-submit hook (Claude default dialect,
+#    Cursor dialect via --json)
 # ----------------------------------------------------------------------
-echo "==> Writing $DETECT_HOOK..."
-cat > "$DETECT_HOOK" << 'DETECT_INTENT_EOF'
+cat > "$STAGING/detect-mr-intent.sh" << 'DETECT_INTENT_EOF'
 #!/usr/bin/env bash
+# detect-mr-intent.sh — suggests /mr-triage when the prompt mentions MRs.
+# Modes:
+#   (default)  Claude Code UserPromptSubmit dialect (hookSpecificOutput JSON)
+#   --json     Cursor beforeSubmitPrompt dialect (top-level additional_context)
 
-PROMPT=$(jq -r '.prompt // ""' 2>/dev/null || echo "")
+MODE="${1:-}"
+
+PROMPT=$(jq -r '.prompt // .user_input // .message // empty' 2>/dev/null || echo "")
 
 if [ -z "$PROMPT" ]; then
   exit 0
 fi
 
+NOTE="SYSTEM NOTE: User prompt is about MR/merge request review or triage. Proactively invoke the mr-triage skill if the user wants to triage or respond to MR review threads."
+
 if echo "$PROMPT" | grep -qiE \
   'merge.{0,3}request|mr.{0,3}triage|/mr-triage|![0-9]+|\bMR\b.{0,20}(comment|thread|review|triage)|(comment|thread|review|triage).{0,20}\bMR\b|balas.{0,15}reviewer|thread.{0,15}(belum|unresolved)|(review|triage).{0,10}thread'; then
-  printf '{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "SYSTEM NOTE: User prompt is about MR/merge request review or triage. Proactively invoke the mr-triage skill if the user wants to triage or respond to MR review threads."}}\n'
+  if [ "$MODE" = "--json" ]; then
+    printf '%s' "$NOTE" | jq -Rs '{additional_context: .}'
+  else
+    printf '{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "%s"}}\n' "$NOTE"
+  fi
 fi
 
 exit 0
 DETECT_INTENT_EOF
-chmod +x "$DETECT_HOOK"
-echo "    Done: $DETECT_HOOK"
+chmod +x "$STAGING/detect-mr-intent.sh"
 
 # ----------------------------------------------------------------------
-# 5. mr-triage-preflight.sh — called from inside the fetcher agent
+# 5. mr-triage-preflight.sh — shared by all targets (called from the
+#    fetcher logic; tool-agnostic)
 # ----------------------------------------------------------------------
-echo "==> Writing $PREFLIGHT_SCRIPT..."
-cat > "$PREFLIGHT_SCRIPT" << 'PREFLIGHT_EOF'
+cat > "$STAGING/mr-triage-preflight.sh" << 'PREFLIGHT_EOF'
 #!/usr/bin/env bash
 # mr-triage-preflight.sh — Outputs JSON for /mr-triage Step 0 (GitLab only)
 # Usage: mr-triage-preflight.sh [mr-id-or-url]
@@ -644,31 +682,39 @@ else
     "$HAS_TOKEN" "$HAS_BBFLOW_DECISIONS" "$HAS_BBFLOW_FEATURES" "$HAS_RULES"
 fi
 PREFLIGHT_EOF
-chmod +x "$PREFLIGHT_SCRIPT"
-echo "    Done: $PREFLIGHT_SCRIPT"
+chmod +x "$STAGING/mr-triage-preflight.sh"
+
+# ======================================================================
+# Target installs
+# ======================================================================
 
 # ----------------------------------------------------------------------
-# 6. settings.json — register the detect-mr-intent hook (idempotent)
+# Claude Code — original full-parity layout
 # ----------------------------------------------------------------------
-echo "==> Updating settings.json..."
+install_claude() {
+    local CLAUDE_DIR="$HOME/.claude"
 
-if [ ! -f "$SETTINGS_FILE" ]; then
-    echo '{}' > "$SETTINGS_FILE"
-fi
+    echo "==> [claude] Installing files..."
+    mkdir -p "$CLAUDE_DIR/scripts" "$CLAUDE_DIR/agents" "$CLAUDE_DIR/commands"
+    cp "$STAGING/mr-triage.md"          "$CLAUDE_DIR/commands/mr-triage.md"
+    cp "$STAGING/mr-triage-fetcher.md"  "$CLAUDE_DIR/agents/mr-triage-fetcher.md"
+    cp "$STAGING/mr-triage-auto.md"     "$CLAUDE_DIR/agents/mr-triage-auto.md"
+    cp "$STAGING/detect-mr-intent.sh"   "$CLAUDE_DIR/scripts/detect-mr-intent.sh"
+    cp "$STAGING/mr-triage-preflight.sh" "$CLAUDE_DIR/scripts/mr-triage-preflight.sh"
+    echo "    Done."
 
-if ! command -v jq &> /dev/null; then
-    echo ""
-    echo "WARNING: jq is not installed. Cannot auto-update settings.json."
-    echo "Install jq (brew install jq / apt install jq) and re-run, OR"
-    echo "manually add this to ~/.claude/settings.json under hooks.UserPromptSubmit[0].hooks:"
-    echo ""
-    echo '  {'
-    echo '    "type": "command",'
-    echo '    "command": "~/.claude/scripts/detect-mr-intent.sh",'
-    echo '    "timeout": 5'
-    echo '  }'
-    echo ""
-else
+    echo "==> [claude] Updating settings.json..."
+    local SETTINGS_FILE="$CLAUDE_DIR/settings.json"
+    if [ ! -f "$SETTINGS_FILE" ]; then
+        echo '{}' > "$SETTINGS_FILE"
+    fi
+
+    if ! require_jq_warn "$SETTINGS_FILE"; then
+        echo "Manually add this to ~/.claude/settings.json under hooks.UserPromptSubmit[0].hooks:"
+        echo '  {"type":"command","command":"~/.claude/scripts/detect-mr-intent.sh","timeout":5}'
+        return 0
+    fi
+
     HOOK_ENTRY='{"type":"command","command":"~/.claude/scripts/detect-mr-intent.sh","timeout":5}'
 
     if jq -e '.hooks.UserPromptSubmit[0].hooks[]? | select(.command | contains("detect-mr-intent"))' "$SETTINGS_FILE" > /dev/null 2>&1; then
@@ -685,39 +731,295 @@ else
         echo "$UPDATED" > "$SETTINGS_FILE"
         echo "    Hook added to settings.json."
     fi
-fi
+}
 
 # ----------------------------------------------------------------------
-# Final guidance
+# opencode — command + subagents + chat.message plugin (full parity)
 # ----------------------------------------------------------------------
-cat <<'EOF_DONE'
+install_opencode() {
+    local OC_DIR="$HOME/.config/opencode"
 
-==> Done! /mr-triage is installed.
+    echo "==> [opencode] Installing command + subagents..."
+    mkdir -p "$OC_DIR/commands" "$OC_DIR/agents" "$OC_DIR/scripts" "$OC_DIR/plugins"
 
-Files written:
-  ~/.claude/commands/mr-triage.md
-  ~/.claude/agents/mr-triage-fetcher.md
-  ~/.claude/agents/mr-triage-auto.md
-  ~/.claude/scripts/detect-mr-intent.sh   (hook)
-  ~/.claude/scripts/mr-triage-preflight.sh
+    # Command: swap frontmatter, keep body ($ARGUMENTS works in opencode commands)
+    {
+        printf -- '---\ndescription: Triage unresolved GitLab MR threads — classify MUST_FIX, CONSIDER, WONT_FIX with code verification and business context\n---\n\n'
+        body_of "$STAGING/mr-triage.md"
+    } > "$OC_DIR/commands/mr-triage.md"
 
-Restart Claude Code (or open /hooks) to activate the hook.
+    # Subagents: swap frontmatter (mode: subagent), retarget preflight path
+    {
+        printf -- '---\ndescription: Fetches GitLab MR threads, loads business context, and enriches with code snippets for the mr-triage workflow. Returns structured JSON.\nmode: subagent\n---\n\n'
+        body_of "$STAGING/mr-triage-fetcher.md" \
+          | sed 's|~/.claude/scripts/mr-triage-preflight.sh|~/.config/opencode/scripts/mr-triage-preflight.sh|g'
+    } > "$OC_DIR/agents/mr-triage-fetcher.md"
 
-Required external setup (NOT auto-installed):
+    {
+        printf -- '---\ndescription: Autonomous mr-triage agent for --auto mode. Classifies threads, auto-publishes WONT_FIX replies, and reports MUST_FIX/CONSIDER without user interaction.\nmode: subagent\n---\n\n'
+        body_of "$STAGING/mr-triage-auto.md"
+    } > "$OC_DIR/agents/mr-triage-auto.md"
+
+    cp "$STAGING/mr-triage-preflight.sh" "$OC_DIR/scripts/mr-triage-preflight.sh"
+    echo "    Done: $OC_DIR/commands/mr-triage.md, $OC_DIR/agents/mr-triage-{fetcher,auto}.md"
+
+    echo "==> [opencode] Writing plugins/mr-triage-intent.js..."
+    cat > "$OC_DIR/plugins/mr-triage-intent.js" << PLUGIN_EOF
+// Suggests /mr-triage when the user's message is about MR review/triage.
+const INTENT_RE = /merge.{0,3}request|mr.{0,3}triage|\/mr-triage|!\d+|\bMR\b.{0,20}(comment|thread|review|triage)|(comment|thread|review|triage).{0,20}\bMR\b|balas.{0,15}reviewer|thread.{0,15}(belum|unresolved)|(review|triage).{0,10}thread/i
+
+export const MrTriageIntentPlugin = async () => {
+  return {
+    "chat.message": async (input, output) => {
+      try {
+        const text = output.parts
+          .filter((p) => p.type === "text")
+          .map((p) => p.text ?? "")
+          .join("\n")
+        if (!text || !INTENT_RE.test(text)) return
+        output.parts.push({
+          type: "text",
+          text: "SYSTEM NOTE: User prompt is about MR/merge request review or triage. Proactively invoke the mr-triage workflow if the user wants to triage or respond to MR review threads.",
+        })
+      } catch {
+        // never break the chat flow on hook failure
+      }
+    },
+  }
+}
+PLUGIN_EOF
+    echo "    Done: $OC_DIR/plugins/mr-triage-intent.js"
+
+    cat <<'OC_DONE'
+
+[opencode] Required external setup (NOT auto-installed):
+  1. GITLAB_TOKEN — export it in your shell or set "env" via shell profile.
+  2. MCP server — register gitlab-communication-server in opencode.json:
+       { "mcp": { "gitlab-communication-server": { "type": "local", "command": [...], "enabled": true } } }
+     Without it, /mr-triage falls back to the GitLab REST API (still needs GITLAB_TOKEN).
+  3. jq — used by the preflight script.
+OC_DONE
+}
+
+# ----------------------------------------------------------------------
+# Cursor — single inlined command + beforeSubmitPrompt hook.
+# Cursor has no custom sub-agents, so the fetcher/auto logic is merged
+# into one command document.
+# ----------------------------------------------------------------------
+install_cursor() {
+    local CURSOR_DIR="$HOME/.cursor"
+
+    echo "==> [cursor] Installing inlined /mr-triage command..."
+    mkdir -p "$CURSOR_DIR/commands" "$CURSOR_DIR/hooks"
+
+    cat > "$CURSOR_DIR/commands/mr-triage.md" << 'CURSOR_CMD_EOF'
+# /mr-triage (single-agent)
+
+Triage unresolved GitLab MR review threads — classify `MUST_FIX`, `CONSIDER`, or `WONT_FIX` with code verification and business-context awareness.
+
+**Input:** the MR ID or URL from the user's message (flags: `--auto`, `--dry-run`). If none was provided, ASK: "Which MR ID or URL?"
+
+## Constraints
+- Platform: GITLAB only. GitHub is not supported — abort if a GitHub URL is given.
+- Replies: English only.
+- Reply-and-resolve are coupled: every posted reply also resolves the thread in the same action.
+- Thread resolution: only after explicit user confirmation (interactive mode). In `--auto` mode you are authorized to auto-resolve WONT_FIX threads.
+- Exclude the MR author's own comments from the reviewer thread set, unless the author started a thread with a question (heuristic below).
+- All MCP write calls retry up to 2× with 1s/3s backoff on transient errors.
+
+## Dispatch Table
+| Method | Post Reply | Resolve |
+|---|---|---|
+| GITLAB/MCP | `create_draft_note(project_id, mr_iid, discussion_id, body)` then `bulk_publish_draft_notes` | `resolve_merge_request_thread(project_id, mr_iid, discussion_id, resolved=true)` |
+| GITLAB/API | `POST /api/v4/projects/{url-encoded-path}/merge_requests/{iid}/discussions/{discussion_id}/notes` body: `{body: text}` | `PUT .../discussions/{discussion_id}` body: `{resolved: true}` |
+
+## Mode Dispatch
+- `dry_run=true` IF input contains `--dry-run`, ELSE `false`
+- `mode=AUTO` IF input contains `--auto`, ELSE `INTERACTIVE`
+- `mr_args` = input with flags stripped
+- `--dry-run` is only valid with `--auto`. Otherwise STOP with an error.
+
+Run PHASE 1 → PHASE 2 → PHASE 3. Then:
+- `mode=INTERACTIVE` → follow PHASE 4 (one question per assistant turn).
+- `mode=AUTO` → follow PHASE A autonomously (zero user interaction).
+
+---
+
+## PHASE 1: Preflight, Fetch & Enrich (do all of this yourself)
+
+**1. Preflight.** Run `[Bash]: ~/.cursor/hooks/mr-triage-preflight.sh {mr_args}`.
+IF output JSON contains `"error"` → show it and stop.
+PARSE → `{host, project_path, mr_iid, fetch_method, has_token, has_bbflow_decisions, has_bbflow_features, has_rules}`.
+IF `fetch_method == "API"` AND `has_token=false` → STOP: "GITLAB_TOKEN env var missing — set it or register the gitlab-communication-server MCP."
+
+**2. Fetch threads (paginated).**
+MCP (default): loop `page=1, per_page=100` until a batch returns < 100 results; concatenate. Also call `get_merge_request(project_id, mr_iid)` once for `{mr_title, mr_author, mr_iid, mr_url}`.
+API fallback: `GET /api/v4/projects/{url-encoded-path}/merge_requests/{iid}/discussions?per_page=100&page={N}` header `PRIVATE-TOKEN: $GITLAB_TOKEN`.
+Retry transient failures up to 2× (1s/3s backoff), then abort with the error.
+
+MAP each discussion → `{id, file_path=position.new_path, line_number=position.new_line, reviewer_username=notes[0].author.username, reviewer_body=notes[0].body, notes[], mr_author}`
+`is_resolved` = `true` iff EVERY note satisfies `(!note.resolvable || note.resolved)`; discussions with no resolvable notes are treated as `false`.
+
+FILTER (in order): drop system notes; drop resolved; drop threads started by `mr_author` whose body is NOT a question (question heuristic: contains `?`, `wdyt`, `thoughts`, `feedback`, `input?`, or starts with `should we` / `would it` / `can we`). GROUP by `created_at DESC`; keep the top group (latest review round) as `threads[]`.
+
+**3. Load business context.** `[PARALLEL]`:
+- IF `has_bbflow_decisions`: read `.bbflow/codebase/business-decisions.md` → `sources["decisions"]`
+- IF `has_bbflow_features`: per `thread.file_path` → infer feature name → read `.bbflow/codebase/features/{feature}.md` → `sources["feature:{name}"]`
+- IF `has_rules`: glob `.claude/rules/*.md` and read each → `sources["rule:{file}"]`
+
+IF 0 sources found, auto-discover candidates in the repo root: `README.md`, `AGENTS.md`, `.cursorrules`, `.cursor/rules/**/*.{md,mdc}`, `docs/**/*.md`, `adr/**/*.md`, `decisions/**/*.md`, `rfcs/**/*.md` (cap 30). Show numbered previews (first H1) and ask which to load ("1,3" / "all" / "manual" / "skip"). Load selections fully (cap 50 KB/file) into `sources["doc:{relative_path}"]`.
+
+Build structured `conflicts[]` when two sources disagree on the same topic: `{topic, affected_keywords[], source_a, statement_a, source_b, statement_b}`. Do NOT resolve conflicts here — surface them (interactive mode asks the user later; auto mode treats unresolved conflicts as CONSIDER).
+
+**4. Enrich each thread.** `[PARALLEL]` batch-read: for threads with `file_path` + `line_number`: read `offset=max(0,line_number-15), limit=60` → `code_snippet` (dedupe by `(file_path, offset)`).
+Per thread (serial):
+- `has_reply` = any author-note matches `/(fixed|addressed|done|resolved|updated|applied|pushed|PTAL|good catch|✅|fixed in [a-f0-9]{7,})/i`
+- `reviewer_nit` = body matches `/minor|nit|up to you|🟡/i`
+- `core_claim` = what-is-claimed, file referenced, functions/vars mentioned
+- `fix_verified`: `null` if `has_reply=false` or no snippet or runtime-only claim; `true` if snippet shows issue gone; `false` if snippet still contains the exact flagged issue.
+
+---
+
+## PHASE 2: Classify Each Thread (first match wins)
+
+1. Reviewer references function/var **not present in actual code** → `WONT_FIX(STALE_PREMISE)`
+2. Reviewer assumes behavior **not occurring in actual code** → `WONT_FIX(STALE_PREMISE)`
+3. `has_reply=true` AND `fix_verified=true` → `WONT_FIX(ALREADY_FIXED)`
+3a. `has_reply=true` AND `fix_verified=false` → `MUST_FIX(CLAIMED_BUT_NOT_IMPLEMENTED)`
+3b. `has_reply=true` AND `fix_verified=null` → `WONT_FIX(ALREADY_FIXED)` + "runtime-only, cannot verify from code"
+4. Body substring-matches a `sources` keyword/content AND no conflict covers it → `WONT_FIX(BUSINESS_DECISION)` — cite source + ±200 char matching window
+5. Body matches unresolved-conflict `affected_keywords` → `CONSIDER` (LOW confidence, "needs team alignment")
+6. Out-of-MR-scope tests/refactor/cleanup → `WONT_FIX(FOLLOW_UP_TASK)`
+7. `reviewer_nit=true` → `CONSIDER`
+8. Valid improvement, no production risk → `CONSIDER`
+9. Bug with correct premise, impacts production behavior → `MUST_FIX`
+
+Confidence: HIGH (code verified + context loaded + no conflicts); MEDIUM (no context, or skipped conflict); max MEDIUM with 0 sources; LOW for runtime-only claims.
+
+---
+
+## PHASE 3: Triage Report
+```
+# MR Triage Report
+**MR:** !{iid} — {title} | **Unresolved:** {N} | **Date:** {date} | **Mode:** INTERACTIVE|AUTO[ --dry-run]
+
+| 🔴 MUST_FIX | 🟡 CONSIDER | ✅ WONT_FIX |
+|---|---|---|
+| {N} | {N} | {N} |
+
+### Thread #{N}: {summary}
+File `path:line` | Verdict {verdict}({sub-reason}) | Confidence {level}
+Claim: {...} | Code: {...} | Context: {...} | Action: {... or draft reply}
+```
+
+---
+
+## PHASE 4: Interactive Processing (INTERACTIVE mode)
+
+**HARD RULE — one question per assistant turn:** emit exactly ONE thread header + ONE question per assistant turn, then STOP and wait. Never combine threads in one response.
+
+Resolved-thread guard: if `thread.is_resolved=true`, never post or resolve — you may still implement the code fix; say "(thread already resolved on GitLab — only the code fix will be applied)".
+
+For each thread in order MUST_FIX → CONSIDER → WONT_FIX, show header (summary, file:line, verdict, confidence, claim, code state), then:
+
+- **MUST_FIX:** suggest primary fix (+ alternative if meaningfully different). ASK `(1) Implement fix (2) Discuss (3) Skip`. On implement: edit the file → re-read edited lines to verify → if verified and unresolved, ASK "Post reply + resolve? (yes/no)" → if yes use Dispatch Table. If not verified, warn and re-offer options.
+- **CONSIDER:** show draft reply + suggested improvement. ASK `(1) Implement + post reply + resolve (2) Post reply + resolve (3) Discuss (4) Skip`.
+- **WONT_FIX:** show draft reply. ASK `(1) Post reply + resolve (2) Modify reply (3) Skip`.
+
+Reply templates: `STALE_PREMISE` → "This reference appears stale — {x} doesn't match current code."; `ALREADY_FIXED` → "Already addressed — {what the code shows}. Closing."; `BUSINESS_DECISION` → "Intentional per {source}: {statement}."; `FOLLOW_UP_TASK` → "Valid point, out of scope for this MR — will track separately.".
+
+Retry policy: on MCP write failure, retry 2× (1s/3s); then offer "(1) Retry once more (2) Skip this thread".
+
+Final summary:
+```
+Replies — Posted: {N} | Modified: {N} | Skipped: {N} | Resolved: {N}
+Fixes   — Implemented: {N} | Post-discussion: {N} | Skipped: {N}
+```
+
+---
+
+## PHASE A: Autonomous Processing (AUTO mode, zero questions)
+
+1. Classify per PHASE 2.
+2. Unless dry-run: list drafts (`list_draft_notes`), delete ONLY drafts tagged with the hidden marker `<!-- mr-triage-auto -->` (never touch others).
+3. Generate WONT_FIX reply text per templates above; append `\n\n<!-- mr-triage-auto -->` marker to every body.
+   - Dry-run: store replies as previews, skip ALL writes.
+   - Otherwise: `[PARALLEL]` create draft notes × N, then `bulk_publish_draft_notes`, then `[PARALLEL]` resolve × N WONT_FIX threads.
+   - Collect failures into `failed_ops[]` after retries exhausted.
+4. Return the auto-report:
+   - Normal: counts table + "Auto-Resolved" list (reply posted & resolved, confidence) + "Needs Manual Action" (MUST_FIX with fix suggestion, CONSIDER with confidence) + failed ops. Point to `/mr-triage {mr_iid}` (without --auto) for manual handling.
+   - Dry-run: same but titled "DRY RUN", showing reply previews under "Would Auto-Resolve", ending with "🧪 DRY RUN — nothing was posted to GitLab."
+CURSOR_CMD_EOF
+    echo "    Done: $CURSOR_DIR/commands/mr-triage.md"
+
+    echo "==> [cursor] Installing hook scripts..."
+    cp "$STAGING/mr-triage-preflight.sh" "$CURSOR_DIR/hooks/mr-triage-preflight.sh"
+    cp "$STAGING/detect-mr-intent.sh"    "$CURSOR_DIR/hooks/detect-mr-intent.sh"
+    chmod +x "$CURSOR_DIR/hooks/"*.sh
+    echo "    Done."
+
+    echo "==> [cursor] Updating hooks.json..."
+    local HOOKS_FILE="$CURSOR_DIR/hooks.json"
+    if [ ! -f "$HOOKS_FILE" ]; then
+        echo '{"version":1,"hooks":{}}' > "$HOOKS_FILE"
+    fi
+
+    if ! require_jq_warn "$HOOKS_FILE"; then
+        echo "Manually add this to ~/.cursor/hooks.json under hooks.beforeSubmitPrompt:"
+        echo "  {\"command\": \"$CURSOR_DIR/hooks/detect-mr-intent.sh --json\"}"
+        return 0
+    fi
+
+    if jq -e '.hooks.beforeSubmitPrompt[]? | select((.command // "") | contains("detect-mr-intent"))' "$HOOKS_FILE" > /dev/null 2>&1; then
+        echo "    Hook already exists, skipping."
+    else
+        UPDATED=$(jq --arg cmd "$CURSOR_DIR/hooks/detect-mr-intent.sh --json" '
+            .hooks.beforeSubmitPrompt = ((.hooks.beforeSubmitPrompt // []) + [{"command": $cmd}])
+        ' "$HOOKS_FILE")
+        echo "$UPDATED" > "$HOOKS_FILE"
+        echo "    Hook added to hooks.json (beforeSubmitPrompt)."
+    fi
+
+    cat <<'CURSOR_DONE'
+
+[cursor] Limitations vs Claude/opencode:
+  - No custom sub-agents: fetcher/auto logic runs inline in one command.
+  - beforeSubmitPrompt injects context only (cannot force reply placement).
+
+[cursor] Required external setup (NOT auto-installed):
+  1. GITLAB_TOKEN — export it in your shell.
+  2. MCP server — register gitlab-communication-server in ~/.cursor/mcp.json.
+     Without it, /mr-triage falls back to the GitLab REST API (still needs GITLAB_TOKEN).
+  3. jq — used by the hook & preflight scripts.
+  Restart Cursor to activate hooks.
+CURSOR_DONE
+}
+
+# ----------------------------------------------------------------------
+echo "==> Installing mr-triage (target: $TARGET)"
+# ----------------------------------------------------------------------
+
+has_target claude   && install_claude
+has_target opencode && install_opencode
+has_target cursor   && install_cursor
+
+if has_target claude; then
+cat <<'EOF_CLAUDE_DONE'
+
+[claude] Required external setup (NOT auto-installed):
   1. GITLAB_TOKEN — set in ~/.claude/settings.json under "env":
        "env": { "GITLAB_TOKEN": "glpat-xxxxxxxxxxxx" }
      OR export it in your shell.
-
-  2. MCP server `gitlab-communication-server` — must be registered.
-     Check ~/.mcp.json or ~/.claude.json. Without it, /mr-triage will
-     fall back to the GitLab REST API (still needs GITLAB_TOKEN).
-
+  2. MCP server gitlab-communication-server — must be registered
+     (~/.mcp.json or ~/.claude.json). Without it, falls back to REST API.
   3. jq — used by the preflight & hook scripts.
-       macOS: brew install jq
-       Linux: apt install jq
 
 Usage:
   /mr-triage <mr-id-or-url>             # interactive, thread-by-thread
   /mr-triage --auto <mr-id>             # autonomous WONT_FIX auto-resolve
   /mr-triage --auto --dry-run <mr-id>   # preview, no posts
-EOF_DONE
+EOF_CLAUDE_DONE
+fi
+
+echo ""
+echo "==> Done!"

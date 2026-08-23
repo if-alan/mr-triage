@@ -66,6 +66,8 @@ From the repository root:
 bash mr-triage/install-mr-triage.sh
 ```
 
+Add `--target claude|cursor|opencode|all` to limit installation (default `all`). On Cursor the fetcher/auto sub-agents don't exist, so their logic is inlined into a single command; the detect hook uses Cursor's `beforeSubmitPrompt` (context injection only).
+
 ### Option 2 — Copy to a fresh machine
 
 1. Copy `install-mr-triage.sh` to the new machine (`scp`, USB, cloud sync, etc.).
