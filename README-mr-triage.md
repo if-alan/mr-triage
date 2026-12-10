@@ -66,7 +66,7 @@ From the repository root:
 bash mr-triage/install-mr-triage.sh
 ```
 
-Add `--target claude|cursor|opencode|all` to limit installation (default `all`). On Cursor the fetcher/auto sub-agents don't exist, so their logic is inlined into a single command; the detect hook uses Cursor's `beforeSubmitPrompt` (context injection only).
+Add `--target claude|cursor|opencode|antigravity|all` to limit installation (default `all`). On Cursor the fetcher/auto sub-agents don't exist, so their logic is inlined into a single command; the detect hook uses Cursor's `beforeSubmitPrompt` (context injection only). On Antigravity it installs a plugin at `~/.gemini/config/plugins/mr-triage/` with the `mr-triage` skill/command, `mr-triage-fetcher` and `mr-triage-auto` subagents, and a `PreInvocation` hook.
 
 ### Option 2 — Copy to a fresh machine
 

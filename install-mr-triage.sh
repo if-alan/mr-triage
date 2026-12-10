@@ -1,13 +1,14 @@
 #!/bin/bash
-# Install /mr-triage command + agents + hook for Claude Code, Cursor, and opencode.
-# Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|all]
+# Install /mr-triage command + agents + hook for Claude Code, Cursor, opencode, and Antigravity.
+# Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|antigravity|all]
 # Works on any Mac/Linux machine. Idempotent — safe to run multiple times.
 #
 # Target capabilities:
-#   claude   — command + 2 sub-agents + detect hook (full parity, original)
-#   opencode — command + 2 subagents + chat.message plugin (full parity)
-#   cursor   — single inlined command + beforeSubmitPrompt hook
-#              (Cursor has no custom sub-agents; fetcher/auto logic is merged)
+#   claude      — command + 2 sub-agents + detect hook (full parity, original)
+#   opencode    — command + 2 subagents + chat.message plugin (full parity)
+#   antigravity — plugin (skill + 2 subagents + PreInvocation hook, full parity)
+#   cursor      — single inlined command + beforeSubmitPrompt hook
+#                 (Cursor has no custom sub-agents; fetcher/auto logic is merged)
 
 set -e
 
@@ -15,18 +16,43 @@ TARGET="all"
 while [ $# -gt 0 ]; do
     case "$1" in
         --target=*) TARGET="${1#*=}" ;;
-        --target)   shift; TARGET="$1" ;;
-        *) echo "Unknown option: $1 (use --target claude|cursor|opencode|all)" >&2; exit 1 ;;
+        --target)
+            shift
+            [ -n "${1:-}" ] || { echo "--target requires a value" >&2; exit 1; }
+            TARGET="$1"
+            ;;
+        -h|--help)
+            echo "Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|antigravity|all]"
+            exit 0
+            ;;
+        *) echo "Unknown option: $1 (use --target claude|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
     esac
     shift
 done
 
-case "$TARGET" in
-    claude|cursor|opencode|all) ;;
-    *) echo "Invalid --target '$TARGET' (use claude|cursor|opencode|all)" >&2; exit 1 ;;
-esac
+validate_target() {
+    local item
+    IFS=',' read -ra _targets <<< "$TARGET"
+    for item in "${_targets[@]}"; do
+        case "$item" in
+            claude|cursor|opencode|antigravity|all) ;;
+            *) echo "Invalid --target '$TARGET' (use claude|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
+        esac
+    done
+}
+validate_target
 
-has_target() { [ "$TARGET" = "all" ] || [[ "$TARGET" == *"$1"* ]]; }
+has_target() {
+    local needle="$1"
+    local item
+    IFS=',' read -ra _tlist <<< "$TARGET"
+    for item in "${_tlist[@]}"; do
+        if [ "$item" = "all" ] || [ "$item" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 require_jq_warn() {
     if ! command -v jq &> /dev/null; then
@@ -588,32 +614,55 @@ MRTRIAGE_AUTO_EOF
 
 # ----------------------------------------------------------------------
 # 4. detect-mr-intent.sh — prompt-submit hook (Claude default dialect,
-#    Cursor dialect via --json)
+#    Cursor dialect via --json, Antigravity PreInvocation via --antigravity)
 # ----------------------------------------------------------------------
 cat > "$STAGING/detect-mr-intent.sh" << 'DETECT_INTENT_EOF'
 #!/usr/bin/env bash
 # detect-mr-intent.sh — suggests /mr-triage when the prompt mentions MRs.
 # Modes:
-#   (default)  Claude Code UserPromptSubmit dialect (hookSpecificOutput JSON)
-#   --json     Cursor beforeSubmitPrompt dialect (top-level additional_context)
+#   (default)     Claude Code UserPromptSubmit dialect (hookSpecificOutput JSON)
+#   --json        Cursor beforeSubmitPrompt dialect (top-level additional_context)
+#   --antigravity Antigravity PreInvocationHookResult JSON
 
 MODE="${1:-}"
 
-PROMPT=$(jq -r '.prompt // .user_input // .message // empty' 2>/dev/null || echo "")
+noop_exit() {
+  if [ "$MODE" = "--antigravity" ]; then
+    echo '{}'
+  fi
+  exit 0
+}
+
+if [ "$MODE" = "--antigravity" ]; then
+  command -v jq >/dev/null 2>&1 || noop_exit
+  INPUT=$(cat)
+  INV_NUM=$(printf '%s' "$INPUT" | jq -r '.invocationNum // 0' 2>/dev/null || echo "0")
+  [ "$INV_NUM" != "0" ] && noop_exit
+  PROMPT=$(printf '%s' "$INPUT" | jq -r '.lastUserInput // .prompt // .user_input // .message // empty' 2>/dev/null)
+else
+  PROMPT=$(jq -r '.prompt // .user_input // .message // empty' 2>/dev/null || echo "")
+fi
 
 if [ -z "$PROMPT" ]; then
-  exit 0
+  noop_exit
 fi
 
 NOTE="SYSTEM NOTE: User prompt is about MR/merge request review or triage. Proactively invoke the mr-triage skill if the user wants to triage or respond to MR review threads."
 
-if echo "$PROMPT" | grep -qiE \
+if printf '%s' "$PROMPT" | grep -qiE \
   'merge.{0,3}request|mr.{0,3}triage|/mr-triage|![0-9]+|\bMR\b.{0,20}(comment|thread|review|triage)|(comment|thread|review|triage).{0,20}\bMR\b|balas.{0,15}reviewer|thread.{0,15}(belum|unresolved)|(review|triage).{0,10}thread'; then
-  if [ "$MODE" = "--json" ]; then
+  if [ "$MODE" = "--antigravity" ]; then
+    jq -n --arg msg "$NOTE" '{
+      injectSteps: [{systemMessage: {systemMessage: $msg}}],
+      terminationBehavior: ""
+    }'
+  elif [ "$MODE" = "--json" ]; then
     printf '%s' "$NOTE" | jq -Rs '{additional_context: .}'
   else
     printf '{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "%s"}}\n' "$NOTE"
   fi
+else
+  noop_exit
 fi
 
 exit 0
@@ -996,12 +1045,99 @@ CURSOR_DONE
 }
 
 # ----------------------------------------------------------------------
+# Antigravity — plugin (skill + 2 subagents + PreInvocation hook)
+# ----------------------------------------------------------------------
+install_antigravity() {
+    local PLUGIN_DIR="$HOME/.gemini/config/plugins/mr-triage"
+    local PREFLIGHT_PATH="$PLUGIN_DIR/skills/mr-triage/scripts/mr-triage-preflight.sh"
+
+    echo "==> [antigravity] Installing plugin at $PLUGIN_DIR..."
+    mkdir -p "$PLUGIN_DIR/skills/mr-triage/scripts" "$PLUGIN_DIR/agents" "$PLUGIN_DIR/hooks"
+
+    cat > "$PLUGIN_DIR/plugin.json" << 'PLUGIN_EOF'
+{
+  "name": "mr-triage",
+  "displayName": "MR Triage",
+  "version": "1.0.0",
+  "description": "Triage unresolved GitLab Merge Request review threads into MUST_FIX, CONSIDER, or WONT_FIX with code verification and business context.",
+  "suggestedPrompts": [
+    "Triage unresolved threads on GitLab MR !123",
+    "Run /mr-triage --auto --dry-run on my current MR",
+    "Classify MR review feedback against repo business decisions"
+  ]
+}
+PLUGIN_EOF
+
+    cp "$STAGING/mr-triage.md" "$PLUGIN_DIR/skills/mr-triage/SKILL.md"
+    cp "$STAGING/mr-triage-preflight.sh" "$PREFLIGHT_PATH"
+    chmod +x "$PREFLIGHT_PATH"
+
+    {
+        cat << 'FETCHER_FM_EOF'
+---
+name: mr-triage-fetcher
+description: Fetches GitLab MR threads, loads business context, and enriches with code snippets for the mr-triage workflow. Runs Steps 0–3 autonomously and returns structured JSON for the orchestrator to classify.
+subagent: true
+mainAgent: false
+tools: [read_file, run_command, manage_task]
+---
+
+FETCHER_FM_EOF
+        body_of "$STAGING/mr-triage-fetcher.md" \
+            | sed "s|~/.claude/scripts/mr-triage-preflight.sh|$PREFLIGHT_PATH|g"
+    } > "$PLUGIN_DIR/agents/mr-triage-fetcher.md"
+
+    {
+        cat << 'AUTO_FM_EOF'
+---
+name: mr-triage-auto
+description: Autonomous mr-triage agent for --auto mode. Classifies threads, auto-publishes WONT_FIX replies, and reports MUST_FIX/CONSIDER without user interaction.
+subagent: true
+mainAgent: false
+tools: [read_file, run_command, manage_task, invoke_subagent, manage_subagents, send_message]
+---
+
+AUTO_FM_EOF
+        body_of "$STAGING/mr-triage-auto.md"
+    } > "$PLUGIN_DIR/agents/mr-triage-auto.md"
+
+    cp "$STAGING/detect-mr-intent.sh" "$PLUGIN_DIR/hooks/detect-mr-intent.sh"
+    chmod +x "$PLUGIN_DIR/hooks/detect-mr-intent.sh"
+
+    cat > "$PLUGIN_DIR/hooks.json" << 'HOOKS_EOF'
+{
+  "mr-triage-intent": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/detect-mr-intent.sh --antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}
+HOOKS_EOF
+
+    echo "    Done: $PLUGIN_DIR"
+
+    cat <<'AGY_DONE'
+
+[antigravity] Required external setup (NOT auto-installed):
+  1. GITLAB_TOKEN — export it in your shell profile (needed for REST API fallback).
+  2. MCP server — register gitlab-communication-server in ~/.gemini/config/mcp_config.json.
+     Without it, /mr-triage falls back to the GitLab REST API (still needs GITLAB_TOKEN).
+  3. jq — used by the hook & preflight scripts.
+AGY_DONE
+}
+
+# ----------------------------------------------------------------------
 echo "==> Installing mr-triage (target: $TARGET)"
 # ----------------------------------------------------------------------
 
-has_target claude   && install_claude
-has_target opencode && install_opencode
-has_target cursor   && install_cursor
+has_target claude      && install_claude
+has_target opencode    && install_opencode
+has_target cursor      && install_cursor
+has_target antigravity && install_antigravity
 
 if has_target claude; then
 cat <<'EOF_CLAUDE_DONE'
