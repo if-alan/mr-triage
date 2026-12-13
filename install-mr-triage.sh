@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install /mr-triage command + agents + hook for Claude Code, Cursor, opencode, and Antigravity.
-# Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|antigravity|all]
+# Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all]
 # Works on any Mac/Linux machine. Idempotent — safe to run multiple times.
 #
 # Target capabilities:
@@ -9,6 +9,8 @@
 #   antigravity — plugin (skill + 2 subagents + PreInvocation hook, full parity)
 #   cursor      — single inlined command + beforeSubmitPrompt hook
 #                 (Cursor has no custom sub-agents; fetcher/auto logic is merged)
+#   claude-desktop — not supported (hooks and slash commands). Accepted so --target all
+#                    and the root installer do not fail. Nothing is uploaded.
 
 set -e
 
@@ -22,10 +24,10 @@ while [ $# -gt 0 ]; do
             TARGET="$1"
             ;;
         -h|--help)
-            echo "Usage: bash install-mr-triage.sh [--target claude|cursor|opencode|antigravity|all]"
+            echo "Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all]"
             exit 0
             ;;
-        *) echo "Unknown option: $1 (use --target claude|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
+        *) echo "Unknown option: $1 (use --target claude|claude-desktop|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
     esac
     shift
 done
@@ -35,8 +37,8 @@ validate_target() {
     IFS=',' read -ra _targets <<< "$TARGET"
     for item in "${_targets[@]}"; do
         case "$item" in
-            claude|cursor|opencode|antigravity|all) ;;
-            *) echo "Invalid --target '$TARGET' (use claude|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
+            claude|claude-desktop|cursor|opencode|antigravity|all) ;;
+            *) echo "Invalid --target '$TARGET' (use claude|claude-desktop|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
         esac
     done
 }
@@ -1138,6 +1140,10 @@ has_target claude      && install_claude
 has_target opencode    && install_opencode
 has_target cursor      && install_cursor
 has_target antigravity && install_antigravity
+
+if has_target claude-desktop; then
+    echo "==> [claude-desktop] Not supported on Claude Desktop. mr-triage is a hook and slash command. Nothing to upload."
+fi
 
 if has_target claude; then
 cat <<'EOF_CLAUDE_DONE'
