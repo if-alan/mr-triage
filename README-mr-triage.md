@@ -189,14 +189,11 @@ To stop the suggestion injections in this shell:
 ## Uninstall
 
 ```bash
-rm ~/.claude/commands/mr-triage.md
-rm ~/.claude/agents/mr-triage-fetcher.md
-rm ~/.claude/agents/mr-triage-auto.md
-rm ~/.claude/scripts/detect-mr-intent.sh
-rm ~/.claude/scripts/mr-triage-preflight.sh
+bash install-mr-triage.sh --uninstall --dry-run   # preview
+bash install-mr-triage.sh --uninstall             # add --target to limit it to one tool
 ```
 
-Then edit `~/.claude/settings.json` and remove the `detect-mr-intent.sh` entry under `hooks.UserPromptSubmit[0].hooks`. Restart Claude Code.
+This removes the installed files and the `detect-mr-intent.sh` hook entry from `~/.claude/settings.json` and `~/.cursor/hooks.json` (each is backed up first; needs `jq`). Files you edited are kept and listed. Restart your AI tools afterwards.
 
 Your `GITLAB_TOKEN` and MCP server config are untouched.
 
@@ -205,7 +202,7 @@ Your `GITLAB_TOKEN` and MCP server config are untouched.
 - The installer **never embeds tokens**. Each machine gets its own `GITLAB_TOKEN`.
 - `--auto` mode only writes to threads it can identify as MR-author-actionable; it tags every reply with the hidden marker `<!-- mr-triage-auto -->` and only deletes drafts that carry that marker, so it cannot clobber drafts from teammates or other tooling.
 - `--auto` requires explicit `--auto` flag — there is no implicit autonomous mode. The default `/mr-triage` is fully interactive and asks before every post.
-- The installer is idempotent and only modifies `~/.claude/`. It does not touch `~/.zshrc`, `~/.bashrc`, or any project files.
+- The installer is idempotent and only modifies the config folders of the tools you target (`~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.gemini/config/plugins/mr-triage/`). It does not touch `~/.zshrc`, `~/.bashrc`, or any project files.
 
 ## License
 

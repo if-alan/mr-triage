@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install /mr-triage command + agents + hook for Claude Code, Cursor, opencode, and Antigravity.
-# Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all]
+# Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all] [--uninstall [--dry-run]]
 # Works on any Mac/Linux machine. Idempotent — safe to run multiple times.
 #
 # Target capabilities:
@@ -15,6 +15,8 @@
 set -e
 
 TARGET="all"
+UNINSTALL=false
+DRY_RUN=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --target=*) TARGET="${1#*=}" ;;
@@ -23,14 +25,21 @@ while [ $# -gt 0 ]; do
             [ -n "${1:-}" ] || { echo "--target requires a value" >&2; exit 1; }
             TARGET="$1"
             ;;
+        --uninstall) UNINSTALL=true ;;
+        --dry-run) DRY_RUN=true ;;
         -h|--help)
-            echo "Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all]"
+            echo "Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all] [--uninstall [--dry-run]]"
             exit 0
             ;;
         *) echo "Unknown option: $1 (use --target claude|claude-desktop|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
     esac
     shift
 done
+
+if $DRY_RUN && ! $UNINSTALL; then
+    echo "--dry-run only works together with --uninstall" >&2
+    exit 1
+fi
 
 validate_target() {
     local item
@@ -55,6 +64,259 @@ has_target() {
     done
     return 1
 }
+
+UNINSTALL_NAME="mr-triage"
+# Tool folders that keep a shared ~/.agents/skills link alive.
+UNINSTALL_AGENTS_USERS=""
+# "shared config|script its hook runs"
+UNINSTALL_HOOKS=(
+    ".claude/settings.json|.claude/scripts/detect-mr-intent.sh"
+    ".cursor/hooks.json|.cursor/hooks/detect-mr-intent.sh"
+)
+
+# >>> uninstall helpers >>>
+# Identical in every installer on purpose: each folder stays self-contained.
+#
+# --uninstall runs this same installer into an empty temporary HOME to learn what it
+# creates, then removes only what matches from the real HOME. No second file list to
+# keep in sync. Anything that differs (edited, or from another version) is kept.
+# Folders are never deleted, only reported when they end up empty.
+UNINSTALL_SELF="$0"
+UNINSTALL_ROOT="$(cd "$(dirname "$0")" && pwd)"
+UNINSTALL_STAMP="${AI_KIT_UNINSTALL_STAMP:-$(date +%Y%m%d-%H%M%S)}"
+UNINSTALL_REMOVED=0
+UNINSTALL_KEPT=0
+UNINSTALL_BACKUPS=()
+
+# True when a path is absent, or a dry run already listed it for removal.
+uninstall_gone() {
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
+    grep -qxF -- "$1" "$UNINSTALL_PLAN"
+}
+
+uninstall_keep() {
+    echo "    Kept: $1 ($2)"
+    UNINSTALL_KEPT=$((UNINSTALL_KEPT + 1))
+}
+
+uninstall_remove() {
+    local backup
+    if $DRY_RUN; then
+        echo "    Would remove: $1"
+    else
+        rm -f "$1"
+        echo "    Removed: $1"
+    fi
+    printf '%s\n' "$1" >> "$UNINSTALL_PLAN"
+    UNINSTALL_REMOVED=$((UNINSTALL_REMOVED + 1))
+    for backup in "$1".bak-*; do
+        if [ -e "$backup" ]; then UNINSTALL_BACKUPS+=("$backup"); fi
+    done
+}
+
+# Apply a jq filter ($v = value) to a shared config file, with a backup.
+# Returns 1 when the file could not be handled, so callers can keep what it points to.
+uninstall_edit_json() {
+    local file="$1" what="$2" value="$3" filter="$4" before after backup
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "    WARNING: jq is not installed. Remove $what from $file by hand, then re-run."
+        return 1
+    fi
+    if ! before="$(jq . "$file" 2>/dev/null)" || ! after="$(jq --arg v "$value" "$filter" "$file" 2>/dev/null)"; then
+        echo "    WARNING: could not parse $file. Remove $what from it by hand, then re-run."
+        return 1
+    fi
+    if [ "$before" = "$after" ]; then return 0; fi
+    UNINSTALL_REMOVED=$((UNINSTALL_REMOVED + 1))
+    if $DRY_RUN; then
+        echo "    Would remove $what from $file"
+        return 0
+    fi
+    backup="$file.bak-$UNINSTALL_STAMP"
+    if [ ! -e "$backup" ]; then cp -p "$file" "$backup"; fi
+    # Redirect instead of mv, so a symlinked config and its permissions survive.
+    printf '%s\n' "$after" > "$file"
+    echo "    Removed $what from $file (backup: $backup)"
+}
+
+# Drop hook entries whose command runs $v, in Claude (nested) and Cursor (flat) layouts.
+UNINSTALL_HOOK_FILTER='
+    def mine: ((.command? // "") | tostring | contains($v));
+    def clean:
+        if type == "array" then
+            map(select(mine | not)
+                | if ((.hooks? // null) | type) == "array" and (.hooks | any(.[]; mine))
+                  then (.hooks |= map(select(mine | not))) | select(.hooks | length > 0)
+                  else . end)
+        else . end;
+    if (.hooks? | type) == "object" then
+        .hooks |= with_entries(.value as $old | .value |= clean
+            | select(.value != [] or $old == []))
+    else . end'
+
+uninstall_same_zip() {
+    local pair
+    pair="$(mktemp -d "$UNINSTALL_WORK/zip.XXXXXX")"
+    unzip -q "$1" -d "$pair/a" 2>/dev/null && unzip -q "$2" -d "$pair/b" 2>/dev/null \
+        && diff -rq "$pair/a" "$pair/b" >/dev/null 2>&1
+}
+
+# Generated files can embed the HOME they were written for; compare with it swapped back.
+uninstall_same_file() {
+    local home_escaped
+    if cmp -s "$1" "$2"; then return 0; fi
+    case "$1" in *.zip) uninstall_same_zip "$1" "$2"; return ;; esac
+    grep -qF -- "$UNINSTALL_REF" "$1" || return 1
+    home_escaped="$(printf '%s' "$HOME" | sed 's/[&|\\]/\\&/g')"
+    LC_ALL=C sed "s|$UNINSTALL_REF|$home_escaped|g" "$1" | cmp -s - "$2"
+}
+
+# Remove one path (relative to HOME) if it is still what this installer creates.
+uninstall_path() {
+    local ref="$UNINSTALL_REF/$1" real="$HOME/$1" link
+    if uninstall_gone "$real"; then return 0; fi
+    if printf '%s' "$UNINSTALL_PROTECTED" | grep -qxF -- "$1"; then
+        uninstall_keep "$real" "its hook entry is still registered"
+    elif [ -L "$real" ]; then
+        link="$(readlink "$real")"
+        if [ -L "$ref" ] && { [ "$link" = "$(readlink "$ref")" ] || [ "$real" -ef "$ref" ]; }; then
+            uninstall_remove "$real"
+        elif [[ "$link" == "$UNINSTALL_ROOT/"* ]]; then
+            uninstall_remove "$real"
+        else
+            uninstall_keep "$real" "links elsewhere: $link"
+        fi
+    elif [ -L "$ref" ]; then
+        uninstall_keep "$real" "not a link created by this installer"
+    elif [ -f "$real" ] && uninstall_same_file "$ref" "$real"; then
+        uninstall_remove "$real"
+    else
+        uninstall_keep "$real" "differs from what this installer writes"
+    fi
+}
+
+# ~/.agents/skills is shared by several tools: keep the link while another one uses it.
+uninstall_agents_skill() {
+    local name source dir user
+    name="$(basename "$1")"
+    source="$(readlink "$UNINSTALL_REF/$1")"
+    for dir in $UNINSTALL_AGENTS_USERS; do
+        case "$dir" in
+            */prompts) user="$HOME/$dir/$name.md" ;;
+            *) user="$HOME/$dir/$name" ;;
+        esac
+        if uninstall_gone "$user" || [ ! -L "$user" ]; then continue; fi
+        if [ "$user" -ef "$source" ] || [ "$user" -ef "$source/SKILL.md" ]; then
+            if ! uninstall_gone "$HOME/$1"; then
+                uninstall_keep "$HOME/$1" "still used by ~/$dir"
+            fi
+            return 0
+        fi
+    done
+    uninstall_path "$1"
+}
+
+# True when a folder holds no files or links, other than $2 (optional) and .DS_Store.
+uninstall_dir_clear() {
+    local entry
+    while IFS= read -r entry; do
+        if [ "$entry" != "${2:-}" ] && ! uninstall_gone "$entry"; then return 1; fi
+    done < <(find "$1" ! -type d ! -name .DS_Store)
+}
+
+run_uninstall() {
+    local spec config script rel dir link item files empty=()
+    UNINSTALL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ai-kit-uninstall.XXXXXX")"
+    trap 'rm -rf "$UNINSTALL_WORK"' EXIT
+    UNINSTALL_REF="$UNINSTALL_WORK/home"
+    UNINSTALL_PLAN="${AI_KIT_UNINSTALL_PLAN:-$UNINSTALL_WORK/plan}"
+    UNINSTALL_PROTECTED=""
+    files="$UNINSTALL_WORK/files"
+    mkdir "$UNINSTALL_REF"
+    touch "$UNINSTALL_PLAN"
+
+    echo "==> Uninstalling $UNINSTALL_NAME (target: $TARGET$(if $DRY_RUN; then echo ', dry run'; fi))"
+    if ! env -u XDG_CONFIG_HOME HOME="$UNINSTALL_REF" bash "$UNINSTALL_SELF" --target "$TARGET" \
+        </dev/null >"$UNINSTALL_WORK/log" 2>&1; then
+        echo "ERROR: could not work out what $UNINSTALL_NAME installs. Nothing was removed." >&2
+        tail -n 20 "$UNINSTALL_WORK/log" >&2
+        exit 1
+    fi
+    (cd "$UNINSTALL_REF" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$files"
+
+    # Hook entries go first, so a config never points at a script that is already gone.
+    for spec in ${UNINSTALL_HOOKS[@]+"${UNINSTALL_HOOKS[@]}"}; do
+        config="${spec%%|*}"
+        script="${spec#*|}"
+        if [ ! -f "$UNINSTALL_REF/$config" ] || ! grep -qF -- "$script" "$HOME/$config" 2>/dev/null; then
+            continue
+        fi
+        if ! uninstall_edit_json "$HOME/$config" "the $(basename "$script") hook" "$script" "$UNINSTALL_HOOK_FILTER"; then
+            UNINSTALL_PROTECTED="$UNINSTALL_PROTECTED$script"$'\n'
+        fi
+    done
+
+    while IFS= read -r rel; do
+        case "$rel" in
+            .claude/settings.json|.cursor/hooks.json|.cursor/sandbox.json) ;; # shared configs
+            .agents/skills/*|.gemini/config/plugins/*/plugin.json) ;;         # handled below
+            *) uninstall_path "$rel" ;;
+        esac
+    done < "$files"
+
+    while IFS= read -r rel; do
+        uninstall_agents_skill "$rel"
+    done < <(grep '^\.agents/skills/' "$files" || true)
+
+    # Dangling links into this folder: skills or commands renamed or deleted since the install.
+    while IFS= read -r dir; do
+        for link in "$HOME/$dir"/*; do
+            if [ -L "$link" ] && [ ! -e "$link" ] && [[ "$(readlink "$link")" == "$UNINSTALL_ROOT/"* ]] \
+                && ! uninstall_gone "$link"; then
+                uninstall_remove "$link"
+            fi
+        done
+    done < <(cd "$UNINSTALL_REF" && find . -type l -exec dirname {} \; | sed 's|^\./||' | sort -u)
+
+    if declare -F uninstall_extra >/dev/null; then uninstall_extra; fi
+
+    # A plugin manifest can be shared (rules + skills): remove it with the last plugin file.
+    while IFS= read -r rel; do
+        if uninstall_gone "$HOME/$rel"; then continue; fi
+        if uninstall_dir_clear "$(dirname "$HOME/$rel")" "$HOME/$rel"; then
+            uninstall_path "$rel"
+        else
+            uninstall_keep "$HOME/$rel" "other files in this plugin still need it"
+        fi
+    done < <(grep '^\.gemini/config/plugins/.*/plugin\.json$' "$files" || true)
+
+    while IFS= read -r dir; do
+        if [ -d "$HOME/$dir" ] && uninstall_dir_clear "$HOME/$dir"; then empty+=("$HOME/$dir"); fi
+    done < <(sed -n -E 's#^(\.gemini/config/plugins/[^/]+|\.gemini/plugins/[^/]+|\.gemini/gemini-app-uploads|\.claude-desktop-uploads)/.*#\1#p' "$files" | sort -u)
+
+    if [ ${#empty[@]} -gt 0 ]; then
+        echo "    Empty kit folders left in place (safe to delete by hand):"
+        for item in "${empty[@]}"; do echo "      $item"; done
+    fi
+    if [ ${#UNINSTALL_BACKUPS[@]} -gt 0 ]; then
+        echo "    Backups from earlier installs (not restored; move one back if you want it):"
+        for item in "${UNINSTALL_BACKUPS[@]}"; do echo "      $item"; done
+    fi
+    if $DRY_RUN; then
+        echo "==> Dry run: $UNINSTALL_REMOVED to remove, $UNINSTALL_KEPT to keep. Nothing was changed."
+    else
+        echo "==> $UNINSTALL_NAME: $UNINSTALL_REMOVED removed, $UNINSTALL_KEPT kept."
+    fi
+    if [ "$UNINSTALL_KEPT" -gt 0 ]; then
+        echo "    For files kept as \"differs\": delete them by hand, or re-run the installer (it replaces them) and uninstall again."
+    fi
+}
+
+if $UNINSTALL; then
+    run_uninstall
+    exit 0
+fi
+# <<< uninstall helpers <<<
 
 require_jq_warn() {
     if ! command -v jq &> /dev/null; then
