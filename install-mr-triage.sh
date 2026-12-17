@@ -175,6 +175,8 @@ uninstall_same_file() {
 uninstall_path() {
     local ref="$UNINSTALL_REF/$1" real="$HOME/$1" link
     if uninstall_gone "$real"; then return 0; fi
+    # Optional hook: true when another installer still needs this path (it reports why).
+    if declare -F uninstall_held >/dev/null && uninstall_held "$1"; then return 0; fi
     if printf '%s' "$UNINSTALL_PROTECTED" | grep -qxF -- "$1"; then
         uninstall_keep "$real" "its hook entry is still registered"
     elif [ -L "$real" ]; then
