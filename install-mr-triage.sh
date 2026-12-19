@@ -1,6 +1,8 @@
 #!/bin/bash
 # Install /mr-triage command + agents + hook for Claude Code, Cursor, opencode, and Antigravity.
-# Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all] [--uninstall [--dry-run]]
+# Codex, Gemini CLI, and Gemini.app get the single inlined command (no sub-agents, no hook).
+# Claude Desktop: not applicable (no hooks, no sub-agents).
+# Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|codex|gemini|gemini-app|all] [--uninstall [--dry-run]]
 # Works on any Mac/Linux machine. Idempotent — safe to run multiple times.
 #
 # Target capabilities:
@@ -28,10 +30,10 @@ while [ $# -gt 0 ]; do
         --uninstall) UNINSTALL=true ;;
         --dry-run) DRY_RUN=true ;;
         -h|--help)
-            echo "Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|all] [--uninstall [--dry-run]]"
+            echo "Usage: bash install-mr-triage.sh [--target claude|claude-desktop|cursor|opencode|antigravity|codex|gemini|gemini-app|all] [--uninstall [--dry-run]]"
             exit 0
             ;;
-        *) echo "Unknown option: $1 (use --target claude|claude-desktop|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
+        *) echo "Unknown option: $1 (use --target claude|claude-desktop|cursor|opencode|antigravity|codex|gemini|gemini-app|all)" >&2; exit 1 ;;
     esac
     shift
 done
@@ -46,8 +48,8 @@ validate_target() {
     IFS=',' read -ra _targets <<< "$TARGET"
     for item in "${_targets[@]}"; do
         case "$item" in
-            claude|claude-desktop|cursor|opencode|antigravity|all) ;;
-            *) echo "Invalid --target '$TARGET' (use claude|claude-desktop|cursor|opencode|antigravity|all)" >&2; exit 1 ;;
+            claude|claude-desktop|cursor|opencode|antigravity|codex|gemini|gemini-app|all) ;;
+            *) echo "Invalid --target '$TARGET' (use claude|claude-desktop|cursor|opencode|antigravity|codex|gemini|gemini-app|all)" >&2; exit 1 ;;
         esac
     done
 }
@@ -73,6 +75,62 @@ UNINSTALL_HOOKS=(
     ".claude/settings.json|.claude/scripts/detect-mr-intent.sh"
     ".cursor/hooks.json|.cursor/hooks/detect-mr-intent.sh"
 )
+
+# T3 Code runs Antigravity with its own profile, which reads plugins only from <profile>/config/plugins.
+# Identical in every installer that writes Antigravity plugins.
+T3_AGY_PROFILES="$HOME/.t3/userdata/providers/antigravity"
+T3_AGY_PLUGINS_SRC="$HOME/.gemini/config/plugins"
+
+# Link each existing T3 Code profile's config/plugins to the shared plugin folder.
+# Only profiles that already have a config folder are touched. A real folder is never replaced.
+link_t3_antigravity_plugins() {
+    local profile config plugins
+    [ -d "$T3_AGY_PROFILES" ] || return 0
+    for profile in "$T3_AGY_PROFILES"/*/; do
+        config="${profile%/}/config"
+        [ -d "$config" ] || continue
+        plugins="$config/plugins"
+        if [ -L "$plugins" ] && [ "$(readlink "$plugins")" = "$T3_AGY_PLUGINS_SRC" ]; then
+            echo "    T3 Code profile already linked: $plugins"
+        elif [ -e "$plugins" ] || [ -L "$plugins" ]; then
+            echo "    WARNING: $plugins exists and does not link to $T3_AGY_PLUGINS_SRC. Left unchanged."
+        else
+            ln -s "$T3_AGY_PLUGINS_SRC" "$plugins"
+            echo "    Linked T3 Code profile plugins: $plugins → $T3_AGY_PLUGINS_SRC"
+        fi
+    done
+}
+
+# True while any plugin file is left in the shared folder. plugin.json manifests do not count:
+# the uninstall removes a manifest once its own plugin folder is empty.
+t3_plugins_in_use() {
+    local entry
+    while IFS= read -r entry; do
+        if ! uninstall_gone "$entry"; then return 0; fi
+    done < <(find "$T3_AGY_PLUGINS_SRC" ! -type d ! -name .DS_Store ! -name plugin.json 2>/dev/null)
+    return 1
+}
+
+# Uninstall pass only. Removes a T3 link that points at the shared folder, unless another
+# installed component still has plugin files there.
+unlink_t3_antigravity_plugins() {
+    local profile plugins
+    [ -d "$T3_AGY_PROFILES" ] || return 0
+    for profile in "$T3_AGY_PROFILES"/*/; do
+        plugins="${profile%/}/config/plugins"
+        if [ ! -L "$plugins" ] || [ "$(readlink "$plugins")" != "$T3_AGY_PLUGINS_SRC" ]; then continue; fi
+        if uninstall_gone "$plugins"; then continue; fi
+        if t3_plugins_in_use; then
+            uninstall_keep "$plugins" "other ai-kit plugins still use the shared plugin folder"
+        else
+            uninstall_remove "$plugins"
+        fi
+    done
+}
+
+uninstall_extra() {
+    if has_target antigravity; then unlink_t3_antigravity_plugins; fi
+}
 
 # >>> uninstall helpers >>>
 # Identical in every installer on purpose: each folder stays self-contained.
@@ -1121,13 +1179,8 @@ OC_DONE
 # Cursor has no custom sub-agents, so the fetcher/auto logic is merged
 # into one command document.
 # ----------------------------------------------------------------------
-install_cursor() {
-    local CURSOR_DIR="$HOME/.cursor"
-
-    echo "==> [cursor] Installing inlined /mr-triage command..."
-    mkdir -p "$CURSOR_DIR/commands" "$CURSOR_DIR/hooks"
-
-    cat > "$CURSOR_DIR/commands/mr-triage.md" << 'CURSOR_CMD_EOF'
+write_single_agent_command() {
+    cat > "$1" << 'CURSOR_CMD_EOF'
 # /mr-triage (single-agent)
 
 Triage unresolved GitLab MR review threads — classify `MUST_FIX`, `CONSIDER`, or `WONT_FIX` with code verification and business-context awareness.
@@ -1265,6 +1318,15 @@ Fixes   — Implemented: {N} | Post-discussion: {N} | Skipped: {N}
    - Normal: counts table + "Auto-Resolved" list (reply posted & resolved, confidence) + "Needs Manual Action" (MUST_FIX with fix suggestion, CONSIDER with confidence) + failed ops. Point to `/mr-triage {mr_iid}` (without --auto) for manual handling.
    - Dry-run: same but titled "DRY RUN", showing reply previews under "Would Auto-Resolve", ending with "🧪 DRY RUN — nothing was posted to GitLab."
 CURSOR_CMD_EOF
+}
+
+install_cursor() {
+    local CURSOR_DIR="$HOME/.cursor"
+
+    echo "==> [cursor] Installing inlined /mr-triage command..."
+    mkdir -p "$CURSOR_DIR/commands" "$CURSOR_DIR/hooks"
+
+    write_single_agent_command "$CURSOR_DIR/commands/mr-triage.md"
     echo "    Done: $CURSOR_DIR/commands/mr-triage.md"
 
     echo "==> [cursor] Installing hook scripts..."
@@ -1394,6 +1456,113 @@ HOOKS_EOF
      Without it, /mr-triage falls back to the GitLab REST API (still needs GITLAB_TOKEN).
   3. jq — used by the hook & preflight scripts.
 AGY_DONE
+    echo "==> [antigravity] Linking T3 Code profiles to the plugin folder..."
+    link_t3_antigravity_plugins
+}
+
+# ----------------------------------------------------------------------
+# Codex, Gemini CLI, Gemini.app — the single inlined command (no sub-agents, no hooks).
+# Step 0 runs the preflight from a shared copy, because those tools have no ~/.cursor/hooks folder.
+# ----------------------------------------------------------------------
+MR_SHARED_DIR="$HOME/.config/ai-kit/mr-triage"
+GEMINI_APP_UPLOADS_DIR="$HOME/.gemini/gemini-app-uploads"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+# Write $1 (a temp file) to $2 unless $2 already has the same content.
+replace_if_changed() {
+    local tmp="$1"
+    local target="$2"
+    mkdir -p "$(dirname "$target")"
+    if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+        rm -f "$tmp"
+        echo "    Already up to date: $target"
+        return 0
+    fi
+    if [ -L "$target" ]; then
+        rm -f "$target"
+    elif [ -e "$target" ]; then
+        echo "    Backing up existing file → ${target}.bak-${STAMP}"
+        mv "$target" "${target}.bak-${STAMP}"
+    fi
+    mv "$tmp" "$target"
+    echo "    Written: $target"
+}
+
+# The command body with Gemini-safe text: "!{" would be read as a shell injection by Gemini CLI.
+portable_command_body() {
+    local tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/mr-triage-body.XXXXXX")"
+    write_single_agent_command "$tmp"
+    sed -e "s|~/.cursor/hooks/mr-triage-preflight.sh|~/.config/ai-kit/mr-triage/mr-triage-preflight.sh|g" \
+        -e 's/!{/! {/g' "$tmp"
+    rm -f "$tmp"
+}
+
+install_shared_preflight() {
+    mkdir -p "$MR_SHARED_DIR"
+    cp "$STAGING/mr-triage-preflight.sh" "$MR_SHARED_DIR/mr-triage-preflight.sh"
+    chmod +x "$MR_SHARED_DIR/mr-triage-preflight.sh"
+    echo "    Preflight: $MR_SHARED_DIR/mr-triage-preflight.sh"
+}
+
+install_codex() {
+    local target="$HOME/.codex/prompts/mr-triage.md"
+    local tmp
+    echo "==> [codex] Installing /prompts:mr-triage..."
+    tmp="$(mktemp "${TMPDIR:-/tmp}/mr-triage-codex.XXXXXX")"
+    portable_command_body > "$tmp"
+    replace_if_changed "$tmp" "$target"
+    echo "    Best-effort: no sub-agents and no prompt hook on Codex. The command runs inline."
+}
+
+install_gemini() {
+    local target="$HOME/.gemini/commands/mr-triage.toml"
+    local body tmp
+    echo "==> [gemini] Installing /mr-triage custom command..."
+    body="$(portable_command_body)"
+    case "$body" in
+        *"'''"*) echo "ERROR: mr-triage command text contains triple single quotes; cannot write a TOML literal string." >&2; exit 1 ;;
+    esac
+    tmp="$(mktemp "${TMPDIR:-/tmp}/mr-triage-gemini.XXXXXX")"
+    printf 'description = "%s"\nprompt = '"'''"'\n%s'"'''"'\n' \
+        "Triage unresolved GitLab MR review threads into MUST_FIX, CONSIDER, or WONT_FIX." "$body" > "$tmp"
+    replace_if_changed "$tmp" "$target"
+    echo "    Best-effort: no sub-agents and no prompt hook on Gemini CLI. The command runs inline."
+}
+
+write_gemini_app_upload_zip() {
+    local name="$1"
+    local source_dir="$2"
+    local dest="$GEMINI_APP_UPLOADS_DIR/$name.zip"
+    local tmp
+    if ! command -v zip >/dev/null 2>&1; then
+        echo "      WARNING: zip is missing. Upload this folder instead: $source_dir"
+        return 0
+    fi
+    mkdir -p "$GEMINI_APP_UPLOADS_DIR"
+    tmp="${dest}.tmp-${STAMP}"
+    rm -f "$tmp"
+    (
+        cd "$source_dir" || exit 1
+        zip -qr -X "$tmp" . -x '*.DS_Store' -x '__MACOSX/*'
+    )
+    mv "$tmp" "$dest"
+    echo "      Upload zip → $dest"
+}
+
+
+install_gemini_app() {
+    local stage
+    echo "==> [gemini-app] Packaging mr-triage for upload..."
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/mr-triage-gemini-app.XXXXXX")"
+    mkdir -p "$stage/mr-triage"
+    {
+        printf -- '---\nname: mr-triage\ndescription: Triage unresolved GitLab MR review threads into MUST_FIX, CONSIDER, or WONT_FIX.\n---\n\n'
+        portable_command_body
+    } > "$stage/mr-triage/SKILL.md"
+    write_gemini_app_upload_zip "mr-triage" "$stage/mr-triage"
+    rm -rf "$stage"
+    echo "    Best-effort: no sub-agents and no hook. Upload it in Customize → Skills → Create → Upload."
 }
 
 # ----------------------------------------------------------------------
@@ -1404,9 +1573,15 @@ has_target claude      && install_claude
 has_target opencode    && install_opencode
 has_target cursor      && install_cursor
 has_target antigravity && install_antigravity
+has_target codex       && install_codex
+has_target gemini      && install_gemini
+has_target gemini-app  && install_gemini_app
+if has_target codex || has_target gemini || has_target gemini-app; then
+    install_shared_preflight
+fi
 
 if has_target claude-desktop; then
-    echo "==> [claude-desktop] Not supported on Claude Desktop. mr-triage is a hook and slash command. Nothing to upload."
+    echo "    not applicable: claude-desktop (mr-triage is a hook and a slash command; Claude Desktop has neither, and nothing is uploaded)"
 fi
 
 if has_target claude; then
